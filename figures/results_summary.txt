@@ -1,0 +1,21 @@
+QUANTITATIVE RESULTS SUMMARY
+============================================================
+
+Convergence Point: 155,511 timesteps
+PPO vs Naive: +353.8%
+PPO vs Random: +203.7%
+
+Baseline Comparison:
+  PPO Agent: Reward=74915, Productivity=5576
+  Naive (9-5): Reward=-7547, Productivity=1229
+  Random: Reward=-2457, Productivity=1836
+
+Action Distribution:
+  Work: 39.5%
+  Break: 60.5%
+
+Scenario Performance:
+  Midday: 9572
+  Erratic: 4593
+  Sustained: 10799
+  Spikes: 12262

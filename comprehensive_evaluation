@@ -1,0 +1,822 @@
+"""
+Comprehensive Evaluation Script for PPO Noise Scheduler (IMPROVED)
+===================================================================
+Fixes:
+- Fig 2: Better axis limits for negative values
+- Fig 4: Clearer threshold behavior explanation
+- Fig 5: Consistent colors (green/red), clearer purpose
+- Fig 6: Four separate heatmaps per scenario
+
+Run this AFTER training the agent with train_agent.py
+"""
+
+from ppo_agent import PPOAgent
+from B_scheduler_env import NoiseSchedulerEnv
+from Ai_generate_data import generate_noise_data
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import numpy as np
+import os
+
+# Create output directory for figures
+os.makedirs("figures", exist_ok=True)
+
+# ============================================================================
+# HELPER FUNCTIONS
+# ============================================================================
+
+def run_episode(env, policy='ppo', model=None):
+    """
+    Run a single episode with a given policy.
+    """
+    obs, _ = env.reset()
+    done = False
+    history = []
+    total_reward = 0
+    
+    while not done:
+        current_idx = env.current_step
+        hour = env.data.iloc[current_idx]['Hour']
+        loudness = env.data.iloc[current_idx]['Loudness']
+        
+        if policy == 'ppo':
+            action, _ = model.predict(obs, deterministic=True)
+        elif policy == 'naive_9to5':
+            if 9 <= hour < 17:
+                action = 0  # WORK
+            else:
+                action = 1  # BREAK
+        elif policy == 'random':
+            action = np.random.randint(0, 3)
+        else:
+            raise ValueError(f"Unknown policy: {policy}")
+        
+        obs, reward, terminated, _, _ = env.step(action)
+        done = terminated
+        total_reward += reward
+        
+        if action == 0 and loudness < 0.4:
+            prod_score = (1.0 - loudness)
+        else:
+            prod_score = 0.0
+        
+        history.append({
+            'Day': env.data.iloc[current_idx]['DayOfWeek'],
+            'Hour': hour,
+            'Loudness': loudness,
+            'Action': action,
+            'Productivity': prod_score,
+            'Reward': reward
+        })
+    
+    return history, total_reward
+
+
+def calculate_metrics(history):
+    """Calculate summary metrics from episode history."""
+    df = pd.DataFrame(history)
+    
+    total_productivity = df['Productivity'].sum()
+    total_reward = df['Reward'].sum()
+    
+    action_counts = df['Action'].value_counts(normalize=True)
+    pct_work = action_counts.get(0, 0) * 100
+    pct_break = action_counts.get(1, 0) * 100
+    
+    
+    quiet_mask = df['Loudness'] < 0.4
+    noisy_mask = df['Loudness'] >= 0.4
+    
+    work_in_quiet = ((df['Action'] == 0) & quiet_mask).sum()
+    work_in_noise = ((df['Action'] == 0) & noisy_mask).sum()
+    break_in_noise = ((df['Action'] == 1) & noisy_mask).sum()
+    break_in_quiet = ((df['Action'] == 1) & quiet_mask).sum()
+    
+    return {
+        'Total Productivity': total_productivity,
+        'Total Reward': total_reward,
+        '% Work': pct_work,
+        '% Break': pct_break,
+        
+        'Work in Quiet': work_in_quiet,
+        'Work in Noise': work_in_noise,
+        'Break in Noise': break_in_noise,
+        'Break in Quiet': break_in_quiet
+    }
+
+
+# ============================================================================
+# FIGURE 1: LEARNING CURVE (with explanation)
+# ============================================================================
+
+def plot_learning_curve():
+    """
+    Plot the training learning curve with convergence marker.
+    
+    PURPOSE: Demonstrates that the agent actually learned - shows improvement
+    over training time, convergence point, and stability after learning.
+    """
+    print("Generating Figure 1: Learning Curve...")
+    
+    fig, ax = plt.subplots(figsize=(10, 5), dpi=120)
+    log_path = os.path.join("logs", "training_log.monitor.csv")
+    
+    if not os.path.exists(log_path):
+        print(f"  Warning: Log file not found at {log_path}")
+        return None
+    
+    log_df = pd.read_csv(log_path, skiprows=1)
+    x = log_df['l'].cumsum()
+    y = log_df['r']
+    
+    window = max(1, int(len(y) * 0.1))
+    y_moving_avg = y.rolling(window=window).mean()
+    
+    ax.scatter(x, y, alpha=0.4, color='gray', s=8, label='Episode Reward', zorder=2)
+    ax.plot(x, y_moving_avg, color='#2E86AB', linewidth=1.5, label='Moving Average', zorder=1)
+    
+    peak_reward = y_moving_avg.max()
+    threshold = 0.95 * peak_reward
+    convergence_indices = np.where(y_moving_avg >= threshold)[0]
+    
+    convergence_timestep = None
+    if len(convergence_indices) > 0:
+        conv_idx = convergence_indices[0]
+        convergence_timestep = int(x.iloc[conv_idx])
+        ax.axvline(x=convergence_timestep, color='#E94F37', linestyle='--', 
+                   linewidth=2, alpha=0.8, 
+                   label=f'95% Convergence ({convergence_timestep:,} steps)')
+    
+    ax.set_xlabel('Total Timesteps', fontsize=11)
+    ax.set_ylabel('Episode Reward', fontsize=11)
+    ax.set_title('PPO Agent Learning Curve', 
+                fontsize=12, fontweight='bold')
+    ax.legend(loc='lower right', fontsize=9)
+    ax.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.savefig('figures/fig1_learning_curve.png', dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved: figures/fig1_learning_curve.png")
+    print(f"  Convergence at: {convergence_timestep:,} timesteps")
+    return convergence_timestep
+
+# Minor comment: appended to create a small commit (no functional change)
+
+
+# ============================================================================
+# FIGURE 2: BASELINE COMPARISON (FIXED AXIS)
+# ============================================================================
+
+def plot_baseline_comparison(model):
+    """Compare PPO agent against naive and random baselines."""
+    print("Generating Figure 2: Baseline Comparison...")
+    
+    generate_noise_data(mode='TRAIN', output_file='test_baseline.csv')
+    
+    results = {}
+    
+    for policy_name in ['ppo', 'naive_9to5', 'random']:
+        env = NoiseSchedulerEnv(data_file='test_baseline.csv')
+        history, total_reward = run_episode(env, policy=policy_name, model=model)
+        metrics = calculate_metrics(history)
+        results[policy_name] = metrics
+        print(f"  {policy_name}: Reward={total_reward:.1f}, Productivity={metrics['Total Productivity']:.1f}")
+    
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5), dpi=120)
+    
+    policies = ['PPO Agent', 'Naive (9-5)', 'Random']
+    rewards = [results['ppo']['Total Reward'], 
+               results['naive_9to5']['Total Reward'], 
+               results['random']['Total Reward']]
+    colors = ['#2E86AB', '#A23B72', '#F18F01']
+    
+    bars1 = axes[0].bar(policies, rewards, color=colors, edgecolor='white', linewidth=1.5)
+    axes[0].set_ylabel('Total Episode Reward', fontsize=11)
+    axes[0].set_title('Cumulative Reward Comparison', fontsize=12, fontweight='bold')
+    axes[0].axhline(y=0, color='black', linewidth=0.8)
+    
+    # FIX: Extend y-axis to accommodate negative values with labels
+    min_reward = min(rewards)
+    max_reward = max(rewards)
+    y_padding = (max_reward - min_reward) * 0.15
+    axes[0].set_ylim(min_reward - y_padding, max_reward + y_padding)
+    
+    for bar, val in zip(bars1, rewards):
+        height = bar.get_height()
+        axes[0].annotate(f'{val:,.0f}',
+                        xy=(bar.get_x() + bar.get_width() / 2, height),
+                        xytext=(0, 5 if height >= 0 else -15),
+                        textcoords="offset points",
+                        ha='center', va='bottom' if height >= 0 else 'top',
+                        fontsize=11, fontweight='bold')
+    
+    productivity = [results['ppo']['Total Productivity'], 
+                    results['naive_9to5']['Total Productivity'], 
+                    results['random']['Total Productivity']]
+    
+    bars2 = axes[1].bar(policies, productivity, color=colors, edgecolor='white', linewidth=1.5)
+    axes[1].set_ylabel('Total Productivity Score', fontsize=11)
+    axes[1].set_title('Productivity Comparison', fontsize=12, fontweight='bold')
+    
+    # FIX: Extend y-axis to provide space for labels
+    max_prod = max(productivity)
+    axes[1].set_ylim(0, max_prod * 1.15)
+    
+    for bar, val in zip(bars2, productivity):
+        height = bar.get_height()
+        axes[1].annotate(f'{val:,.0f}',
+                        xy=(bar.get_x() + bar.get_width() / 2, height),
+                        xytext=(0, 5),
+                        textcoords="offset points",
+                        ha='center', va='bottom',
+                        fontsize=11, fontweight='bold')
+    
+    ppo_vs_naive = ((results['ppo']['Total Productivity'] - results['naive_9to5']['Total Productivity']) 
+                    / max(results['naive_9to5']['Total Productivity'], 1)) * 100
+    ppo_vs_random = ((results['ppo']['Total Productivity'] - results['random']['Total Productivity']) 
+                     / max(results['random']['Total Productivity'], 1)) * 100
+    
+    plt.suptitle('PPO Agent vs Baseline Strategies', fontsize=14, fontweight='bold', y=1.02)
+    plt.tight_layout()
+    plt.savefig('figures/fig2_baseline_comparison.png', dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved: figures/fig2_baseline_comparison.png")
+    print(f"  PPO vs Naive: {ppo_vs_naive:+.1f}%")
+    print(f"  PPO vs Random: {ppo_vs_random:+.1f}%")
+    
+    os.remove('test_baseline.csv')
+    
+    return results, ppo_vs_naive, ppo_vs_random
+
+
+# ============================================================================
+# FIGURE 3: NOISE SCENARIO EXAMPLES
+# ============================================================================
+
+def plot_noise_scenarios():
+    """Show example days for each noise scenario type."""
+    print("Generating Figure 3: Noise Scenario Examples...")
+    
+    fig, axes = plt.subplots(2, 2, figsize=(14, 8), dpi=120)
+    axes = axes.flatten()
+    
+    scenarios = ['TEST_MIDDAY', 'TEST_ERRATIC', 'TEST_SUSTAINED', 'TEST_SPIKES']
+    titles = ['Midday Peak Pattern', 'Erratic Bursts Pattern', 'Sustained Block Pattern', 'Random Spikes Pattern']
+    colors = ['#2E86AB', '#A23B72', '#F18F01', '#C73E1D']
+    
+    for idx, (scenario, title, color) in enumerate(zip(scenarios, titles, colors)):
+        np.random.seed(42)
+        generate_noise_data(mode=scenario, output_file=f'temp_{scenario}.csv')
+        
+        df = pd.read_csv(f'temp_{scenario}.csv')
+        day_data = df.iloc[-288:].copy()
+        x_hours = np.linspace(0, 24, len(day_data))
+        
+        axes[idx].fill_between(x_hours, 0, day_data['Loudness'], 
+                               color=color, alpha=0.3)
+        axes[idx].plot(x_hours, day_data['Loudness'], color=color, linewidth=1.5)
+        
+        axes[idx].axhline(y=0.4, color='red', linestyle='--', alpha=0.7, 
+                         linewidth=1.5, label='Focus Threshold (0.4)')
+        
+        axes[idx].set_xlim(0, 24)
+        axes[idx].set_ylim(0, 1.05)
+        axes[idx].set_xlabel('Hour of Day')
+        axes[idx].set_ylabel('Noise Level')
+        axes[idx].set_title(title, fontsize=11, fontweight='bold')
+        axes[idx].set_xticks(range(0, 25, 3))
+        axes[idx].grid(True, alpha=0.3)
+        axes[idx].legend(loc='upper right', fontsize=8)
+        
+        os.remove(f'temp_{scenario}.csv')
+    
+    plt.suptitle('Training Data - Noise Scenario Types', fontsize=14, fontweight='bold')
+    plt.tight_layout()
+    plt.savefig('figures/fig3_noise_scenarios.png', dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved: figures/fig3_noise_scenarios.png")
+
+
+# ============================================================================
+# FIGURE 4: AGENT BEHAVIOR ACROSS SCENARIOS (IMPROVED)
+# ============================================================================
+
+def plot_agent_scenarios(model):
+    """Show how the trained agent behaves in each test scenario."""
+    print("Generating Figure 4: Agent Behavior Across Scenarios...")
+    
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10), dpi=120)
+    axes = axes.flatten()
+    
+    scenarios = ['TEST_MIDDAY', 'TEST_ERRATIC', 'TEST_SUSTAINED', 'TEST_SPIKES']
+    titles = ['Midday Peak', 'Erratic Bursts', 'Sustained Block', 'Random Spikes']
+    
+    scenario_results = {}
+    
+    for idx, (scenario, title) in enumerate(zip(scenarios, titles)):
+        np.random.seed(42 + idx)
+        generate_noise_data(mode=scenario, output_file=f'temp_{scenario}.csv')
+        
+        env = NoiseSchedulerEnv(data_file=f'temp_{scenario}.csv')
+        history, total_reward = run_episode(env, policy='ppo', model=model)
+        df = pd.DataFrame(history)
+        
+        metrics = calculate_metrics(history)
+        scenario_results[scenario] = {
+            'reward': total_reward,
+            'productivity': metrics['Total Productivity'],
+            'metrics': metrics
+        }
+        
+        # Get last day
+        subset = df.iloc[-288:].copy()
+        x_hours = np.linspace(0, 24, len(subset))
+        
+        # Use consistent green/red colors
+        axes[idx].fill_between(x_hours, 0, 1, 
+                               where=(subset['Action'].values == 0),
+                               color='#28A745', alpha=0.3, label='WORK')
+        axes[idx].fill_between(x_hours, 0, 1, 
+                               where=(subset['Action'].values == 1),
+                               color='#DC3545', alpha=0.2, label='BREAK')
+        
+        
+        # Plot noise line on top
+        noise_smooth = subset['Loudness'].rolling(window=3, center=True).mean().fillna(subset['Loudness'])
+        axes[idx].plot(x_hours, noise_smooth, color='#333333', alpha=0.8, 
+                      linewidth=2, label='Noise Level')
+        
+        # Threshold line with clearer label
+        axes[idx].axhline(y=0.4, color='red', linestyle='--', alpha=0.6,
+                         linewidth=2, label='Threshold (0.4)')
+        
+        axes[idx].set_xlim(0, 24)
+        axes[idx].set_ylim(0, 1.05)
+        axes[idx].set_xlabel('Hour of Day')
+        axes[idx].set_ylabel('Noise Level')
+        axes[idx].set_title(f'{title}: Productivity = {metrics["Total Productivity"]:.0f}', 
+                           fontsize=11, fontweight='bold')
+        axes[idx].set_xticks(range(0, 25, 3))
+        axes[idx].legend(loc='upper right', fontsize=8)
+        axes[idx].grid(True, alpha=0.2)
+        
+        os.remove(f'temp_{scenario}.csv')
+    
+    plt.suptitle('Trained Agent Behavior Across Different Noise Scenarios', 
+                fontsize=13, fontweight='bold')
+    plt.tight_layout()
+    plt.savefig('figures/fig4_agent_scenarios.png', dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved: figures/fig4_agent_scenarios.png")
+    
+    return scenario_results
+
+
+# ============================================================================
+# FIGURE 5: 24-HOUR SCHEDULE DETAIL (FIXED COLORS + CLEARER PURPOSE)
+# ============================================================================
+
+def plot_schedule_detail(model):
+    """
+    Detailed view of agent's 24-hour schedule on a representative day.
+    
+    PURPOSE: Shows the fine-grained decision-making of the agent - how it
+    responds to noise changes in real-time throughout a single day.
+    """
+    print("Generating Figure 5: 24-Hour Schedule Detail...")
+    
+    env = NoiseSchedulerEnv(data_file='noise_data.csv')
+    history, _ = run_episode(env, policy='ppo', model=model)
+    df = pd.DataFrame(history)
+    
+    subset = df.iloc[-288:].copy()
+    x_hours = np.linspace(0, 24, len(subset))
+    
+    fig, ax = plt.subplots(figsize=(14, 5), dpi=120)
+    
+    # FIXED: Use consistent green/red colors (matching Figure 4)
+    ax.fill_between(x_hours, 0, 1, where=(subset['Action'].values == 0),
+                    color='#28A745', alpha=0.3, label='WORK')
+    ax.fill_between(x_hours, 0, 1, where=(subset['Action'].values == 1),
+                    color='#DC3545', alpha=0.2, label='BREAK')
+    
+    
+    # Plot noise line
+    noise_smooth = subset['Loudness'].rolling(window=3, center=True).mean().fillna(subset['Loudness'])
+    ax.plot(x_hours, noise_smooth, color='#333333', alpha=0.8, linewidth=2, label='Noise Level')
+    
+    # Threshold line
+    ax.axhline(y=0.4, color='red', linestyle='--', alpha=0.6, 
+               linewidth=2, label='Focus Threshold (0.4)')
+    
+    ax.set_xlim(0, 24)
+    ax.set_ylim(0, 1.05)
+    ax.set_xlabel('Hour of Day', fontsize=11)
+    ax.set_ylabel('Noise Level', fontsize=11)
+    ax.set_title('Single-Day Optimised Schedule',
+                #'Real-time agent decisions', 
+                fontsize=12, fontweight='bold')
+    ax.set_xticks(range(0, 25, 1))
+    ax.legend(loc='upper right', fontsize=9)
+    ax.grid(True, alpha=0.3)
+    
+    # Count actions for annotation
+    work_pct = (subset['Action'] == 0).mean() * 100
+    break_pct = (subset['Action'] == 1).mean() * 100
+    
+
+    ax.text(0.02, 0.98, f'Actions: WORK {work_pct:.1f}% | BREAK {break_pct:.1f}%',
+            transform=ax.transAxes, fontsize=10, verticalalignment='top',
+            bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+    
+    plt.tight_layout()
+    plt.savefig('figures/fig5_schedule_detail.png', dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved: figures/fig5_schedule_detail.png")
+    print(f"  Action distribution: WORK={work_pct:.1f}%, BREAK={break_pct:.1f}%")
+
+
+# ============================================================================
+# FIGURE 6: WEEKLY HEATMAPS (4 PANELS - ONE PER SCENARIO)
+# ============================================================================
+
+def plot_heatmaps_per_scenario(model):
+    """Generate weekly productivity heatmap for each scenario type."""
+    print("Generating Figure 6: Weekly Heatmaps (Per Scenario)...")
+    
+    fig, axes = plt.subplots(2, 2, figsize=(16, 10), dpi=120)
+    axes = axes.flatten()
+    
+    scenarios = ['TEST_MIDDAY', 'TEST_ERRATIC', 'TEST_SUSTAINED', 'TEST_SPIKES']
+    titles = ['Midday Peak', 'Erratic Bursts', 'Sustained Block', 'Random Spikes']
+    
+    day_names = {0:'Mon', 1:'Tue', 2:'Wed', 3:'Thu', 4:'Fri', 5:'Sat', 6:'Sun'}
+    
+    for idx, (scenario, title) in enumerate(zip(scenarios, titles)):
+        np.random.seed(100 + idx)  # Different seed for variety
+        generate_noise_data(mode=scenario, output_file=f'temp_heatmap_{scenario}.csv')
+        
+        env = NoiseSchedulerEnv(data_file=f'temp_heatmap_{scenario}.csv')
+        history, _ = run_episode(env, policy='ppo', model=model)
+        df = pd.DataFrame(history)
+        
+        pivot_table = df.pivot_table(index='Day', columns='Hour', 
+                                      values='Productivity', aggfunc='mean')
+        pivot_table = pivot_table.rename(index=day_names)
+        
+        # Ensure all days are present
+        for day in ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']:
+            if day not in pivot_table.index:
+                pivot_table.loc[day] = 0
+        pivot_table = pivot_table.reindex(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'])
+        
+        sns.heatmap(pivot_table, cmap='Greens', linewidths=0.5, linecolor='white',
+                    vmin=0, vmax=1, ax=axes[idx],
+                    cbar_kws={'label': 'Productivity', 'shrink': 0.8})
+        
+        axes[idx].set_title(f'{title} Scenario', fontsize=11, fontweight='bold')
+        axes[idx].set_xlabel('Hour of Day', fontsize=10)
+        axes[idx].set_ylabel('Day of Week', fontsize=10)
+        axes[idx].invert_yaxis()
+        
+        os.remove(f'temp_heatmap_{scenario}.csv')
+    
+    plt.suptitle('Weekly Productivity Heatmaps by Noise Scenario\n' +
+                '(Darker green = higher productivity)',
+                fontsize=14, fontweight='bold')
+    plt.tight_layout()
+    plt.savefig('figures/fig6_heatmaps.png', dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved: figures/fig6_heatmaps.png")
+
+
+# ============================================================================
+# FIGURE 7: SINGLE OVERALL HEATMAP (keeping this as bonus)
+# ============================================================================
+
+def plot_overall_heatmap(model):
+    """Generate overall weekly productivity heatmap from training data."""
+    print("Generating Figure 7: Overall Weekly Heatmap...")
+    
+    env = NoiseSchedulerEnv(data_file='noise_data.csv')
+    history, _ = run_episode(env, policy='ppo', model=model)
+    df = pd.DataFrame(history)
+    
+    pivot_table = df.pivot_table(index='Day', columns='Hour', 
+                                  values='Productivity', aggfunc='mean')
+    
+    day_names = {0:'Monday', 1:'Tuesday', 2:'Wednesday', 3:'Thursday', 
+                 4:'Friday', 5:'Saturday', 6:'Sunday'}
+    pivot_table = pivot_table.rename(index=day_names)
+    
+    fig, ax = plt.subplots(figsize=(14, 5), dpi=120)
+    
+    sns.heatmap(pivot_table, cmap='Greens', linewidths=0.5, linecolor='white',
+                vmin=0, vmax=1, ax=ax,
+                cbar_kws={'label': 'Productivity Score', 'shrink': 0.8})
+    
+    ax.set_title('Average Weekly Productivity Heatmap', 
+                #'Aggregated view across all noise scenarios',
+                fontsize=12, fontweight='bold')
+    ax.set_xlabel('Hour of Day', fontsize=11)
+    ax.set_ylabel('Day of Week', fontsize=11)
+    ax.invert_yaxis()
+    
+    plt.tight_layout()
+    plt.savefig('figures/fig7_overall_heatmap.png', dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved: figures/fig7_overall_heatmap.png")
+
+
+# ============================================================================
+# FIGURE 8: PPO TRAINING METRICS (2x2 Panel)
+# ============================================================================
+
+def plot_ppo_training_metrics():
+    """
+    Plot PPO internal training metrics in a 2x2 panel.
+    
+    PURPOSE: Since we implemented PPO from scratch, this visualizes its internal
+    behaviour during training:
+    - Policy Loss: The clipped surrogate objective. Should decrease and stabilise.
+    - Value Loss: How well the critic predicts returns. Lower is better.
+    - Entropy: Starts high (exploring), decreases as policy becomes confident.
+    - Clip Fraction: How often the ratio is clipped. Should stay around 0.1–0.3.
+                     Too high suggests learning rate is too large; too low suggests
+                     the policy isn't changing.
+    """
+    print("Generating Figure 8: PPO Training Metrics...")
+    
+    import json
+    
+    history_path = 'ppo_noise_scheduler_history.json'
+    
+    if not os.path.exists(history_path):
+        print(f"  Warning: Training history not found at {history_path}")
+        print("  Run train_agent.py first to generate training metrics.")
+        return None
+    
+    # Load training history
+    with open(history_path, 'r') as f:
+        history = json.load(f)
+    
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10), dpi=120)
+    fig.suptitle('PPO Training Metrics\n(Internal algorithm behaviour during training)', 
+                 fontsize=14, fontweight='bold')
+    
+    # Define a smoothing function for clearer trends
+    def smooth(data, window=20):
+        if len(data) < window:
+            return data
+        return np.convolve(data, np.ones(window)/window, mode='valid')
+    
+    # =========================================================================
+    # Panel 1: Policy Loss (top-left)
+    # =========================================================================
+    ax1 = axes[0, 0]
+    if 'policy_losses' in history and len(history['policy_losses']) > 0:
+        policy_losses = history['policy_losses']
+        updates = np.arange(len(policy_losses))
+        
+        # Plot raw data with transparency
+        ax1.plot(updates, policy_losses, color='#E94F37', alpha=0.3, linewidth=0.5)
+        
+        # Plot smoothed line
+        if len(policy_losses) > 20:
+            smoothed = smooth(policy_losses)
+            ax1.plot(np.arange(len(smoothed)) + 10, smoothed, color='#E94F37', 
+                    linewidth=2, label='Smoothed')
+        
+        ax1.set_xlabel('Update Step', fontsize=10)
+        ax1.set_ylabel('Policy Loss', fontsize=10)
+        ax1.set_title('Policy Loss (Clipped Surrogate Objective)',#\nShould decrease and stabilise', 
+                     fontsize=11, fontweight='bold')
+        ax1.grid(True, alpha=0.3)
+        ax1.legend(loc='upper right', fontsize=9)
+    else:
+        ax1.text(0.5, 0.5, 'No policy loss data available', ha='center', va='center',
+                transform=ax1.transAxes, fontsize=12, color='gray')
+        ax1.set_title('Policy Loss', fontsize=11, fontweight='bold')
+    
+    # =========================================================================
+    # Panel 2: Value Loss (top-right)
+    # =========================================================================
+    ax2 = axes[0, 1]
+    if 'value_losses' in history and len(history['value_losses']) > 0:
+        value_losses = history['value_losses']
+        updates = np.arange(len(value_losses))
+        
+        ax2.plot(updates, value_losses, color='#28A745', alpha=0.3, linewidth=0.5)
+        
+        if len(value_losses) > 20:
+            smoothed = smooth(value_losses)
+            ax2.plot(np.arange(len(smoothed)) + 10, smoothed, color='#28A745', 
+                    linewidth=2, label='Smoothed')
+        
+        ax2.set_xlabel('Update Step', fontsize=10)
+        ax2.set_ylabel('Value Loss', fontsize=10)
+        ax2.set_title('Value Loss (Critic Prediction Error)',#\nLower is better', 
+                     fontsize=11, fontweight='bold')
+        ax2.grid(True, alpha=0.3)
+        ax2.legend(loc='upper right', fontsize=9)
+    else:
+        ax2.text(0.5, 0.5, 'No value loss data available', ha='center', va='center',
+                transform=ax2.transAxes, fontsize=12, color='gray')
+        ax2.set_title('Value Loss', fontsize=11, fontweight='bold')
+    
+    # =========================================================================
+    # Panel 3: Entropy (bottom-left)
+    # =========================================================================
+    ax3 = axes[1, 0]
+    if 'entropy_losses' in history and len(history['entropy_losses']) > 0:
+        entropy = history['entropy_losses']
+        updates = np.arange(len(entropy))
+        
+        ax3.plot(updates, entropy, color='#9B59B6', alpha=0.3, linewidth=0.5)
+        
+        if len(entropy) > 20:
+            smoothed = smooth(entropy)
+            ax3.plot(np.arange(len(smoothed)) + 10, smoothed, color='#9B59B6', 
+                    linewidth=2, label='Smoothed')
+        
+        ax3.set_xlabel('Update Step', fontsize=10)
+        ax3.set_ylabel('Entropy', fontsize=10)
+        ax3.set_title('Policy Entropy',#\nStarts high (exploring), decreases as policy becomes confident', 
+                     fontsize=11, fontweight='bold')
+        ax3.grid(True, alpha=0.3)
+        ax3.legend(loc='upper right', fontsize=9)
+    else:
+        ax3.text(0.5, 0.5, 'No entropy data available', ha='center', va='center',
+                transform=ax3.transAxes, fontsize=12, color='gray')
+        ax3.set_title('Entropy', fontsize=11, fontweight='bold')
+    
+    # =========================================================================
+    # Panel 4: Clip Fraction (bottom-right)
+    # =========================================================================
+    ax4 = axes[1, 1]
+    if 'clip_fractions' in history and len(history['clip_fractions']) > 0:
+        clip_fractions = history['clip_fractions']
+        updates = np.arange(len(clip_fractions))
+        
+        ax4.plot(updates, clip_fractions, color='#F39C12', alpha=0.3, linewidth=0.5)
+        
+        if len(clip_fractions) > 20:
+            smoothed = smooth(clip_fractions)
+            ax4.plot(np.arange(len(smoothed)) + 10, smoothed, color='#F39C12', 
+                    linewidth=2, label='Smoothed')
+        
+        # Add reference lines for target range
+        ax4.axhline(y=0.1, color='green', linestyle='--', alpha=0.5, linewidth=1.5, 
+                   label='Target range (0.1-0.3)')
+        ax4.axhline(y=0.3, color='green', linestyle='--', alpha=0.5, linewidth=1.5)
+        ax4.fill_between([0, len(clip_fractions)], 0.1, 0.3, color='green', alpha=0.1)
+        
+        ax4.set_xlabel('Update Step', fontsize=10)
+        ax4.set_ylabel('Clip Fraction', fontsize=10)
+        ax4.set_title('Clip Fraction',#\nShould stay ~0.1–0.3 (too high = LR too large)', 
+                     fontsize=11, fontweight='bold')
+        ax4.set_ylim(0, min(1.0, max(clip_fractions) * 1.2 if clip_fractions else 1.0))
+        ax4.grid(True, alpha=0.3)
+        ax4.legend(loc='upper right', fontsize=9)
+    else:
+        ax4.text(0.5, 0.5, 'No clip fraction data available', ha='center', va='center',
+                transform=ax4.transAxes, fontsize=12, color='gray')
+        ax4.set_title('Clip Fraction', fontsize=11, fontweight='bold')
+    
+    plt.tight_layout()
+    plt.savefig('figures/fig8_ppo_training_metrics.png', dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved: figures/fig8_ppo_training_metrics.png")
+    
+    # Print summary statistics
+    if 'policy_losses' in history and len(history['policy_losses']) > 0:
+        print(f"  Final Policy Loss: {history['policy_losses'][-1]:.4f}")
+    if 'value_losses' in history and len(history['value_losses']) > 0:
+        print(f"  Final Value Loss: {history['value_losses'][-1]:.4f}")
+    if 'entropy_losses' in history and len(history['entropy_losses']) > 0:
+        print(f"  Final Entropy: {history['entropy_losses'][-1]:.4f}")
+    if 'clip_fractions' in history and len(history['clip_fractions']) > 0:
+        avg_clip = np.mean(history['clip_fractions'][-50:])
+        print(f"  Avg Clip Fraction (last 50 updates): {avg_clip:.3f}")
+    
+    return history
+
+
+# ============================================================================
+# RESULTS TABLE
+# ============================================================================
+
+def generate_results_table(convergence_timestep, baseline_results, scenario_results, 
+                           ppo_vs_naive, ppo_vs_random):
+    """Generate a formatted results summary."""
+    print("\n" + "="*60)
+    print("QUANTITATIVE RESULTS SUMMARY")
+    print("="*60)
+    
+    print("\n--- Training Metrics ---")
+    if convergence_timestep:
+        print(f"  Convergence Point (95% of max): {convergence_timestep:,} timesteps")
+    print(f"  Total Training Timesteps: 500,000")
+    
+    print("\n--- Baseline Comparison ---")
+    print(f"  {'Policy':<15} {'Reward':>12} {'Productivity':>14}")
+    print(f"  {'-'*43}")
+    for policy, display_name in [('ppo', 'PPO Agent'), ('naive_9to5', 'Naive (9-5)'), ('random', 'Random')]:
+        r = baseline_results[policy]
+        print(f"  {display_name:<15} {r['Total Reward']:>12,.0f} {r['Total Productivity']:>14,.0f}")
+    
+    print(f"\n  PPO Improvement vs Naive:  {ppo_vs_naive:>+.1f}%")
+    print(f"  PPO Improvement vs Random: {ppo_vs_random:>+.1f}%")
+    
+    print("\n--- PPO Action Distribution ---")
+    ppo = baseline_results['ppo']
+    print(f"  Work:  {ppo['% Work']:.1f}%")
+    print(f"  Break: {ppo['% Break']:.1f}%")
+    
+    
+    print("\n--- Performance Across Scenarios ---")
+    print(f"  {'Scenario':<15} {'Productivity':>12}")
+    print(f"  {'-'*29}")
+    for scenario, data in scenario_results.items():
+        name = scenario.replace('TEST_', '').title()
+        print(f"  {name:<15} {data['productivity']:>12,.0f}")
+    
+    print("\n" + "="*60)
+    
+    # Save to file
+    with open('figures/results_summary.txt', 'w') as f:
+        f.write("QUANTITATIVE RESULTS SUMMARY\n")
+        f.write("="*60 + "\n\n")
+        if convergence_timestep:
+            f.write(f"Convergence Point: {convergence_timestep:,} timesteps\n")
+        f.write(f"PPO vs Naive: {ppo_vs_naive:+.1f}%\n")
+        f.write(f"PPO vs Random: {ppo_vs_random:+.1f}%\n")
+        f.write(f"\nBaseline Comparison:\n")
+        for policy, display_name in [('ppo', 'PPO Agent'), ('naive_9to5', 'Naive (9-5)'), ('random', 'Random')]:
+            r = baseline_results[policy]
+            f.write(f"  {display_name}: Reward={r['Total Reward']:.0f}, Productivity={r['Total Productivity']:.0f}\n")
+        f.write(f"\nAction Distribution:\n")
+        f.write(f"  Work: {ppo['% Work']:.1f}%\n")
+        f.write(f"  Break: {ppo['% Break']:.1f}%\n")
+        
+        f.write(f"\nScenario Performance:\n")
+        for scenario, data in scenario_results.items():
+            name = scenario.replace('TEST_', '').title()
+            f.write(f"  {name}: {data['productivity']:.0f}\n")
+    
+    print("  Results saved to: figures/results_summary.txt")
+
+
+# ============================================================================
+# MAIN EXECUTION
+# ============================================================================
+
+if __name__ == "__main__":
+    print("\n" + "="*60)
+    print("PPO NOISE SCHEDULER - COMPREHENSIVE EVALUATION (v2)")
+    print("="*60 + "\n")
+    
+    # Load the trained model
+    print("Loading trained model...")
+    env = NoiseSchedulerEnv(data_file='noise_data.csv')
+    model = PPOAgent.load("ppo_noise_scheduler", env)
+    print("  Model loaded successfully.\n")
+    
+    # Generate all figures
+    convergence = plot_learning_curve()
+    baseline_results, ppo_vs_naive, ppo_vs_random = plot_baseline_comparison(model)
+    plot_noise_scenarios()
+    scenario_results = plot_agent_scenarios(model)
+    plot_schedule_detail(model)
+    plot_heatmaps_per_scenario(model)  # NEW: 4-panel heatmaps
+    plot_overall_heatmap(model)  # BONUS: Overall heatmap
+    plot_ppo_training_metrics()  # NEW: PPO internal metrics (2x2 panel)
+    
+    # Generate results table
+    generate_results_table(convergence, baseline_results, scenario_results,
+                          ppo_vs_naive, ppo_vs_random)
+    
+    print("\n" + "="*60)
+    print("ALL FIGURES GENERATED SUCCESSFULLY")
+    print("="*60)
+    print("\nFigures created:")
+    print("  - fig1_learning_curve.png (Training progress)")
+    print("  - fig2_baseline_comparison.png (PPO vs baselines)")
+    print("  - fig3_noise_scenarios.png (4 noise types)")
+    print("  - fig4_agent_scenarios.png (Agent behavior per scenario)")
+    print("  - fig5_schedule_detail.png (24-hour detail)")
+    print("  - fig6_heatmaps.png (4 heatmaps per scenario)")
+    print("  - fig7_overall_heatmap.png (Aggregated heatmap)")
+    print("  - fig8_ppo_training_metrics.png (PPO internal metrics)")
+    print("  - results_summary.txt (All metrics)")
+    print("\nCheck the 'figures/' directory for output files.\n")
